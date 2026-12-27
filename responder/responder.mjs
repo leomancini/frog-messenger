@@ -190,11 +190,29 @@ const TASK_UPDATE_TOOL = Object.assign(tool('task_update', 'While carrying out a
 
 // live flight status. adsbdb.com knows the usual route of a flight number; adsb.lol says where that plane is right now.
 // neither needs a key, and neither has timetables: scheduled times, delays and gates are for a web search
-const FLIGHT_TOOL = Object.assign(tool('flight_status', 'See where a flight is right now, live: its route, whether it is in the air, its altitude and speed, how far it is from its destination and about when it will land. It knows flights by number only and has no timetable: for scheduled times, delays, gates or a cancellation, or a flight that has not taken off yet, also use web search. Flights by a regional partner may fly under another number and not be found.', {
+const FLIGHT_TOOL = Object.assign(tool('flight_status', 'See where a flight is right now, live, before and after take-off: its route; whether the plane is at the gate with its systems on, taxiing, on the runway or in the air; its altitude and speed, how far it is from its destination and about when it will land; and any delays the FAA is reporting at its airports (US airports only). It knows flights by number only and has no timetable or gate numbers: the usual departure time comes from a web search, and this cannot say that one flight is late or cancelled before the plane shows up. To follow a flight from before it leaves, schedule a task that checks it every 15 to 30 minutes and reports each change: at the gate, taxiing, airborne, landed. Flights by a regional partner may fly under another number and not be found.', {
   flight: str('The flight number: airline code and number, for example "UA1105", "B6 23" or "DAL402". Work the code out from the airline name if that is what you were given.'),
 }), { strict: false });
 const FLIGHT_UA = { 'user-agent': 'frog-messenger/1.0 (flight status)' };
 const miles = (a, b, c, d) => { const r = Math.PI / 180, x = Math.sin((c - a) * r / 2) ** 2 + Math.cos(a * r) * Math.cos(c * r) * Math.sin((d - b) * r / 2) ** 2; return 7918 * Math.asin(Math.sqrt(x)); };
+// what the faa says about delays at us airports right now (nasstatus.faa.gov, no key): ground stops, ground delay
+// programs and general departure or arrival delays. the nearest thing to a delay forecast that needs no timetable
+async function faaDelays(codes) {
+  if (!codes.length) return '';
+  try {
+    const r = await fetch('https://nasstatus.faa.gov/api/airport-status-information', { headers: FLIGHT_UA, signal: AbortSignal.timeout(10000) });
+    if (!r.ok) return '';
+    const x = await r.text(), val = (b, tag) => new RegExp(`<${tag}[^>]*>([^<]*)</${tag}>`).exec(b)?.[1]?.trim() ?? '', out = [];
+    for (const [, tag, b] of x.matchAll(/<(Ground_Delay|Program|Delay)>([\s\S]*?)<\/\1>/g)) {
+      const a = val(b, 'ARPT'); if (!codes.includes(a)) continue;
+      const why = val(b, 'Reason').toLowerCase();
+      if (tag === 'Ground_Delay') out.push(`${a} has a ground delay program (${why}): flights going there are held at their origin, ${val(b, 'Avg')} on average, up to ${val(b, 'Max')}`);
+      else if (tag === 'Program') out.push(`${a} has a ground stop (${why})${val(b, 'End_Time') ? ` until ${val(b, 'End_Time')}` : ''}: flights going there are not being let off the ground`);
+      else out.push(`${a} has ${(/Type="([^"]+)"/.exec(b)?.[1] ?? 'general').toLowerCase()} delays of ${val(b, 'Min')} to ${val(b, 'Max')}${val(b, 'Trend') ? `, ${val(b, 'Trend').toLowerCase()}` : ''} (${why})`);
+    }
+    return out.length ? `FAA airport delays right now: ${out.join('; ')}.` : `The FAA lists no delay programs at ${codes.join(' or ')} right now.`;
+  } catch { return ''; }
+}
 async function runFlight(input) {
   const f = String(input.flight ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!/^[A-Z0-9]{2,3}\d{1,4}[A-Z]?$/.test(f) || !/[A-Z]/.test(f.slice(0, 3))) return 'error: give the flight as an airline code and a number, like UA1105';
@@ -208,13 +226,14 @@ async function runFlight(input) {
   if (!route && !ac) return `nothing known about a flight ${f}: no route on record and nothing in the air under that number. check the number, or use web search.`;
   const port = (p) => `${p.municipality || p.name} (${p.iata_code || p.icao_code})`;
   const out = [`${route?.callsign_iata || f}${route?.airline?.name ? `, ${route.airline.name}` : ''}${route ? `: usually flies ${port(route.origin)} to ${port(route.destination)}` : ': no route on record for this number'}.`];
-  if (!ac) out.push('Not in the air right now as far as this can see: it has not taken off yet, has already landed, or is out of range (over an ocean). For scheduled times, a delay or a cancellation, use web search.');
+  if (!ac) out.push(`Not in the air or on the ground with its transponder on right now, as far as this can see: it has not started up yet (a plane usually appears at the gate in the last hour before it leaves), has already landed and shut down, or is out of range (over an ocean). This tool has no timetable. The usual departure time can be had from a web search for "${route?.callsign_iata || f} flight schedule", but a search result is the regular timetable, often weeks old, not today's status: say so, and never present it as a live delay or an on-time confirmation.`);
   else {
     const o = route?.origin, d = route?.destination;
     const fromO = o ? miles(ac.lat, ac.lon, o.latitude, o.longitude) : null, toD = d ? miles(ac.lat, ac.lon, d.latitude, d.longitude) : null;
     const plane = [ac.t, ac.r].filter(Boolean).join(', ');
     if (ac.alt_baro === 'ground') {
-      out.push(`On the ground now${toD != null && toD < 6 ? ` at ${port(d)}: it has landed` : fromO != null && fromO < 6 ? ` at ${port(o)}: it has not taken off yet` : ''}${ac.gs > 3 ? `, moving at ${Math.round(ac.gs * 1.151)} mph (taxiing or on the runway)` : ''}.`);
+      const where = toD != null && toD < 6 ? ` at ${port(d)}: it has landed` : fromO != null && fromO < 6 ? ` at ${port(o)}: it has not taken off yet` : '';
+      out.push(`On the ground now${where}. ${ac.gs > 45 ? `Moving at ${Math.round(ac.gs * 1.151)} mph: on the runway, taking off or just landed` : ac.gs > 3 ? `Taxiing at ${Math.round(ac.gs * 1.151)} mph` : `Standing still with its transponder on and this flight number set: at the gate or stand${fromO != null && fromO < 6 ? ', which usually means boarding or about to push back (planes show up like this in roughly the last hour before leaving)' : ''}`}.`);
     } else {
       const rate = ac.baro_rate ?? ac.geom_rate ?? 0, mph = Math.round((ac.gs ?? 0) * 1.151);
       out.push(`In the air now: ${Math.round(ac.alt_baro).toLocaleString('en-US')} feet and ${rate > 400 ? 'climbing' : rate < -400 ? 'descending' : 'level'}, ${mph} mph over the ground.`);
@@ -226,6 +245,9 @@ async function runFlight(input) {
     if (plane) out.push(`Aircraft: ${plane}.`);
     if (route) out.push('The route is the usual one for this flight number; if the position makes no sense for it, today is different.');
   }
+  const us = [route?.origin, route?.destination].filter((p) => p?.country_iso_name === 'US' && p.iata_code).map((p) => p.iata_code);
+  const faa = await faaDelays(us);
+  if (faa) out.push(faa);
   return out.join(' ');
 }
 

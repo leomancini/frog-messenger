@@ -94,7 +94,7 @@ a task runs once, or repeats daily, on weekdays, weekly, monthly, yearly, or eve
 
 ### flights
 
-`flight_status` says where a flight is right now: its usual route (from [adsbdb.com](https://www.adsbdb.com)), and if it is in the air, its altitude, speed, distance from the destination and a landing time worked out from those (live position from [adsb.lol](https://adsb.lol)). neither needs a key. there is no timetable in it: scheduled times, delays, gates and cancellations come from web search, and a flight over an ocean may be out of range. `"flights": false` turns it off.
+`flight_status` says where a flight is right now, before and after take-off: its usual route (from [adsbdb.com](https://www.adsbdb.com)); whether the plane is standing at the gate with its systems on, taxiing, on the runway or in the air, with altitude, speed, distance from the destination and a landing time worked out from those (live position from [adsb.lol](https://adsb.lol)); and any ground stop, ground delay program or general delay the faa reports at its airports ([nasstatus.faa.gov](https://nasstatus.faa.gov), us airports only). none of them needs a key. there is no timetable in it: a plane only shows up in roughly the last hour before it leaves, the usual departure time comes from web search, and it cannot say that one flight is late or cancelled before then. a flight over an ocean may be out of range. to follow a flight from before it leaves, ask for it to be tracked: that becomes a scheduled task that checks every so often and reports each change. `"flights": false` turns it off.
 
 ### photos and links
 
