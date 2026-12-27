@@ -80,6 +80,8 @@ const DEFAULTS = {
   max_notes: 60,               // per thread
   tasks: true,                 // scheduled tasks: something the bot works out and does at a set time, once or repeating (needs memory)
   task_min_minutes: 15,        // the shortest gap between runs of a task that repeats every so many minutes
+  flightaware: false,          // true: flight_status asks flightaware's aeroapi and nothing else (billed per call; key in ~/.config/flightaware/api_key)
+  flightaware_cap: 4,          // dollars a month, by the bot's own count, after which it stops asking flightaware until next month
   flights: true,               // live flight status from adsbdb.com (the route) and adsb.lol (where the plane is now); no key
   max_reminders: 20,           // pending, per thread
   own_account: false,          // true when messages is signed into the frog's own account: every sent message is the frog's
@@ -190,7 +192,7 @@ const TASK_UPDATE_TOOL = Object.assign(tool('task_update', 'While carrying out a
 
 // live flight status. adsbdb.com knows the usual route of a flight number; adsb.lol says where that plane is right now.
 // neither needs a key, and neither has timetables: scheduled times, delays and gates are for a web search
-const FLIGHT_TOOL = Object.assign(tool('flight_status', 'See where a flight is right now, live, before and after take-off: its route; whether the plane is at the gate with its systems on, taxiing, on the runway or in the air; its altitude and speed, how far it is from its destination and about when it will land; and any delays the FAA is reporting at its airports (US airports only). It knows flights by number only and has no timetable or gate numbers: the usual departure time comes from a web search, and this cannot say that one flight is late or cancelled before the plane shows up. To follow a flight from before it leaves, schedule a task that checks it every 15 to 30 minutes and reports each change: at the gate, taxiing, airborne, landed. Flights by a regional partner may fly under another number and not be found.', {
+const FLIGHT_TOOL = Object.assign(tool('flight_status', 'See where a flight is right now, live, before and after take-off: its route; whether the plane is at the gate with its systems on, taxiing, on the runway or in the air; its altitude and speed, how far it is from its destination and about when it will land; and any delays the FAA is reporting at its airports (US airports only). It knows flights by number only and has no timetable or gate numbers: the usual departure time comes from a web search, and this cannot say that one flight is late or cancelled before the plane shows up. To follow a flight from before it leaves, schedule a task that checks it every 15 to 30 minutes and reports each change: at the gate, taxiing, airborne, landed. Over an ocean or the arctic a plane is out of range of the receivers: the tool then gives its last confirmed position with the time, and an estimated position and landing time worked out from that, which must be passed on as estimates and never as live data. A landing it did not see is "probably landed", never a fact. In a repeating check, do not send the chat the same out-of-range news twice. Flights by a regional partner may fly under another number and not be found.', {
   flight: str('The flight number: airline code and number, for example "UA1105", "B6 23" or "DAL402". Work the code out from the airline name if that is what you were given.'),
 }), { strict: false });
 const FLIGHT_UA = { 'user-agent': 'frog-messenger/1.0 (flight status)' };
@@ -213,20 +215,147 @@ async function faaDelays(codes) {
     return out.length ? `FAA airport delays right now: ${out.join('; ')}.` : `The FAA lists no delay programs at ${codes.join(' or ')} right now.`;
   } catch { return ''; }
 }
-async function runFlight(input) {
+// where each flight was last seen, so a plane that goes out of range (the arctic, an ocean) still gets an answer:
+// the last confirmed position and an estimate from it, said to be an estimate
+const FLIGHTS_FILE = path.join(DIR, 'flights.json'), FLIGHT_KEEP = 20 * 3600e3;
+const flightsSeen = () => { try { return JSON.parse(fs.readFileSync(FLIGHTS_FILE, 'utf8')); } catch { return {}; } };
+// minutes until landing as [soonest, latest]: the straight line at this speed, then up to 17% more, which is what
+// long flights lose to their real route and to headwinds further on. under an hour or so the two are the same
+const landing = (toD, mph) => [Math.round(toD / mph * 60 * 1.03 + 8), Math.round(toD / mph * 60 * 1.17 + 12)];
+// the point a share of the way along the great circle from one place to another
+const along = (a, b, c, d, f) => {
+  const r = Math.PI / 180, g = miles(a, b, c, d) / 3959; if (g < 1e-6) return [a, b];
+  const A = Math.sin((1 - f) * g) / Math.sin(g), B = Math.sin(f * g) / Math.sin(g);
+  const x = A * Math.cos(a * r) * Math.cos(b * r) + B * Math.cos(c * r) * Math.cos(d * r), y = A * Math.cos(a * r) * Math.sin(b * r) + B * Math.cos(c * r) * Math.sin(d * r), z = A * Math.sin(a * r) + B * Math.sin(c * r);
+  return [Math.atan2(z, Math.hypot(x, y)) / r, Math.atan2(y, x) / r];
+};
+// the plane, from whichever free tracker has it: adsb.lol, then adsb.fi, by flight number; then, once its hex code is
+// known from an earlier sighting, by that code on adsb.lol and opensky-network.org. each has receivers the others lack
+async function flightLive(get, callsign, hex) {
+  const mine = (a) => a.lat != null && a.lon != null && (!a.flight || a.flight.trim() === callsign);
+  const urls = [`https://api.adsb.lol/v2/callsign/${callsign}`, `https://opendata.adsb.fi/api/v2/callsign/${callsign}`, ...(hex ? [`https://api.adsb.lol/v2/hex/${hex}`] : [])];
+  let failed = 0;
+  for (const url of urls) {
+    try { const a = ((await get(url))?.ac ?? []).filter(mine).sort((x, y) => (x.seen_pos ?? 99) - (y.seen_pos ?? 99))[0]; if (a) return a; } catch { failed++; }
+  }
+  if (hex) try {
+    const v = (await get(`https://opensky-network.org/api/states/all?icao24=${hex}`))?.states?.[0];
+    if (v && v[5] != null && v[6] != null && (!v[1]?.trim() || v[1].trim() === callsign)) return { hex, lat: v[6], lon: v[5], alt_baro: v[8] ? 'ground' : (v[7] ?? v[13] ?? 0) * 3.281, gs: (v[9] ?? 0) * 1.944, baro_rate: (v[11] ?? 0) * 196.9, seen_pos: Math.max(0, Date.now() / 1000 - (v[3] ?? v[4])) };
+  } catch {}
+  if (failed === urls.length) throw new Error('the flight trackers did not answer');
+  return null;
+}
+// what to say when no tracker has the plane now but one had it earlier in this flight
+function flightGap(s, route, port) {
+  const o = route?.origin, d = route?.destination, n = (x) => Math.round(x).toLocaleString('en-US');
+  const fromO = o ? miles(s.lat, s.lon, o.latitude, o.longitude) : null, toD = d ? miles(s.lat, s.lon, d.latitude, d.longitude) : null;
+  const ago = Math.round((Date.now() - s.t) / 60e3), agoText = ago >= 90 ? `${Math.floor(ago / 60)} h ${ago % 60} min ago` : `${ago} minutes ago`;
+  const plane = [s.type, s.reg].filter(Boolean).join(', '), tail = plane ? ` Aircraft: ${plane}.` : '';
+  if (s.alt === 'ground') {
+    if (toD != null && toD < 6) return `It has landed: last seen on the ground at ${port(d)} at ${when(s.t)}, and it has since switched off.${tail}`;
+    return `No tracker has it right now. Last confirmed: on the ground${fromO != null && fromO < 6 ? ` at ${port(o)}` : ''} at ${when(s.t)} (${agoText}). Since then it has either taken off and is out of range of the receivers, or it is still there with its systems off: this cannot tell which.${tail}`;
+  }
+  const mph = Math.round((s.gs ?? 0) * 1.151), lastLine = `${s.projected ? `Last known position, a projection by ${s.projected} and not a live signal (call it an estimate)` : 'Last confirmed position'}, at ${when(s.t)} (${agoText}): ${s.approx ? 'about ' : ''}${n(s.alt)} feet, ${mph} mph${toD != null ? `, ${n(toD)} miles from ${port(d)}` : ''}${fromO != null ? `, ${n(fromO)} miles from ${port(o)}` : ''} (${s.lat.toFixed(1)}, ${s.lon.toFixed(1)}).`;
+  if (toD == null || mph < 120) return `No tracker has it right now: it is out of range of the receivers, or has landed. ${lastLine}${tail}`;
+  if (toD < 150 && (s.alt < 15000 || s.rate < -400) && ago > 12) return `It has probably landed at ${port(d)}: it was last seen ${n(toD)} miles out at ${n(s.alt)} feet${s.rate < -400 ? ' and descending' : ''} at ${when(s.t)}, and no tracker has it since. That is inferred, not confirmed: say "probably landed", never "landed" as a fact. If you were asked to announce the landing, announce it once, in those words.${tail}`;
+  // an arrival time read from the airline's side (see sched below) beats the one worked out from distance and speed
+  const air = s.sched?.eta ? Math.round((s.sched.eta - s.t) / 60e3) : null, [lo, hi] = air ? [air, air] : landing(toD, mph), mid = (lo + hi) / 2;
+  const lands = air ? `landing around ${when(s.sched.eta)} by the airline's estimate (not this tool's)` : `landing between ${when(s.t + lo * 60e3)} and ${when(s.t + hi * 60e3)}`;
+  if (ago > hi + 30) return `No tracker has it right now, and it has not been seen landing. ${lastLine} ${air ? `The airline's estimate had it landing around ${when(s.sched.eta)}` : `Worked out from that, it should have landed between ${when(s.t + lo * 60e3)} and ${when(s.t + hi * 60e3)}`}, so it has probably landed at ${port(d)}: an estimate, not confirmed. Say "probably landed", never "landed" as a fact. If you were asked to announce the landing, announce it once, in those words.${tail}`;
+  const f = Math.min(1, ago / mid), [la, lo2] = along(s.lat, s.lon, d.latitude, d.longitude, f), left = toD * (1 - f);
+  return `It is in the air but out of range of the trackers right now, so there is no live position: say "out of tracker range", and do not say it is over an ocean unless the estimated position below is. ${lastLine} ESTIMATED from that, not live: now roughly ${n(Math.round(left / 50) * 50)} miles from ${port(d)}, somewhere near ${la.toFixed(0)}, ${lo2.toFixed(0)} if it kept to the straight line (the real route can be a few hundred miles off it; name the region only loosely), and ${lands}. Give the last position with its time, then the estimates, and say plainly that ${air ? 'the position is an estimate' : 'they are estimates and that the landing time is a range'}. Live data comes back by itself when the plane is near land again.${ago > lo ? ' It may already be on its way down or landed.' : ''}${tail}`;
+}
+// flightaware's aeroapi (cfg.flightaware): the one source when it is on. it has what the free trackers lack: the
+// timetable, gates, delays, and a position over oceans. it is billed per call, so answers are reused for ten minutes,
+// every call is counted in flightaware-usage.json, and at flightaware_cap dollars in a month it is not asked again.
+// the key is read from its own file each time and goes nowhere but the request header
+const FLIGHT_TOOL_FA = Object.assign(tool('flight_status', 'Look up a flight by number, before, during and after it flies: scheduled, estimated and actual departure and arrival times, terminals, gates and baggage claim, how early or late it is, whether it is cancelled or diverted, and where the plane is now with altitude and speed. Over an ocean or the arctic the position is a projection, not a live signal: the tool says so, and it must be passed on as an estimate. Give arrival times in the time of the place it lands and in the chat\'s own time. If the tool says it cannot check right now, say that, and give the last known details with their time, never as current. In a repeating check, do not send the chat the same news twice.', {
+  flight: str('The flight number: airline code and number, for example "UA1105", "B6 23" or "DAL402". Work the code out from the airline name if that is what you were given.'),
+}), { strict: false });
+const FA_KEY_FILE = path.join(os.homedir(), '.config', 'flightaware', 'api_key'), FA_USAGE_FILE = path.join(DIR, 'flightaware-usage.json'), FA_REUSE = 10 * 60e3, faCache = new Map();
+const FA_FIX = { P: 'a projection, not a live signal: call it an estimate', O: 'an oceanic position report', Z: 'radar', A: 'a live ADS-B signal', M: 'multilateration', D: 'datalink', X: 'a surface signal', S: 'a live signal picked up by satellite' };
+// this month's spending by the bot's own count; add > 0 books a call before it is made, so a failed call still counts
+function faSpent(add = 0) {
+  const month = new Date().toISOString().slice(0, 7);
+  let u; try { u = JSON.parse(fs.readFileSync(FA_USAGE_FILE, 'utf8')); } catch { u = {}; }
+  if (u.month !== month) u = { month, usd: 0, calls: 0 };
+  if (add) { u.usd = Math.round((u.usd + add) * 1000) / 1000; u.calls++; fs.writeFileSync(FA_USAGE_FILE + '.tmp', JSON.stringify(u), { mode: 0o600 }); fs.renameSync(FA_USAGE_FILE + '.tmp', FA_USAGE_FILE); }
+  return u.usd;
+}
+async function faGet(cfg, pathname, price) {
+  if (faSpent() + price > cfg.flightaware_cap) throw new Error("this month's FlightAware limit is used up");
+  let key; try { key = fs.readFileSync(FA_KEY_FILE, 'utf8').trim(); } catch { throw new Error('there is no FlightAware key on this computer'); }
+  faSpent(price);
+  const r = await (globalThis.FA_FETCH ?? fetch)(`https://aeroapi.flightaware.com/aeroapi${pathname}`, { headers: { 'x-apikey': key }, signal: AbortSignal.timeout(15000) });
+  if (!r.ok) throw new Error(`FlightAware answered ${r.status}`);
+  return r.json();
+}
+async function runFlightFA(f, cfg) {
+  const hit = faCache.get(f); if (hit && Date.now() - hit.t < FA_REUSE) return hit.text;
+  const seen = flightsSeen(), keep = (text) => { faCache.set(f, { t: Date.now(), text }); return text; };
+  const ms = (x) => x ? Date.parse(x) : null, port = (p) => p ? `${p.name || p.city} (${p.code_iata || p.code_icao || p.code})` : 'an unknown airport';
+  const both = (x, tz) => { const here = when(x); let there = ''; try { if (tz && tz !== TZ) there = new Date(x).toLocaleString('en-US', { timeZone: tz, weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }); } catch {} return there ? `${there} (${here})` : here; };
+  try {
+    // flightaware wants the three-letter airline code (BAW7, not BA7): adsbdb's airline list, which is free, turns one into the other
+    let id = f;
+    if (!/^[A-Z]{3}\d/.test(f)) try { const line = (await (await fetch(`https://api.adsbdb.com/v0/airline/${f.slice(0, 2)}`, { headers: FLIGHT_UA, signal: AbortSignal.timeout(8000) })).json())?.response; if (Array.isArray(line) && line[0]?.icao) id = line[0].icao + f.slice(2); } catch {}
+    const all = ((await faGet(cfg, `/flights/${id}?ident_type=designator&max_pages=1`, 0.005))?.flights ?? []).filter((x) => x.scheduled_out || x.scheduled_off);
+    if (!all.length) return keep(`FlightAware knows no flight ${f} in the last ten days or the next two. Check the number.`);
+    const now = Date.now(), dep = (x) => ms(x.scheduled_out) ?? ms(x.scheduled_off);
+    // the one in the air; else one that landed in the last three hours; else the next to leave; else the last that left
+    const x = all.find((x) => x.actual_off && !x.actual_on && !x.cancelled) ?? all.find((x) => x.actual_on && now - ms(x.actual_on) < 3 * 3600e3)
+      ?? all.filter((x) => !x.actual_off && dep(x) > now - 6 * 3600e3).sort((a, b) => dep(a) - dep(b))[0] ?? [...all].sort((a, b) => dep(b) - dep(a))[0];
+    const o = x.origin, d = x.destination, otz = o?.timezone, dtz = d?.timezone, late = (s) => s == null ? '' : Math.abs(s) < 180 ? 'on time' : `${Math.round(Math.abs(s) / 60)} minutes ${s < 0 ? 'early' : 'late'}`;
+    const out = [`${x.ident_iata || x.ident || f}: ${port(o)} to ${port(d)}, the flight scheduled to leave the gate at ${both(dep(x), otz)}.`];
+    const gateO = [x.terminal_origin && `Terminal ${x.terminal_origin}`, x.gate_origin && `Gate ${x.gate_origin}`].filter(Boolean).join(', '), gateD = [x.terminal_destination && `Terminal ${x.terminal_destination}`, x.gate_destination ? `Gate ${x.gate_destination}` : 'gate not posted yet', x.baggage_claim && `baggage claim ${x.baggage_claim}`].filter(Boolean).join(', ');
+    const arrive = () => `${x.estimated_on ? `Expected to land at ${both(ms(x.estimated_on), dtz)}` : 'No landing estimate yet'}${x.estimated_in ? `, and to be at the gate at ${both(ms(x.estimated_in), dtz)}` : ''}${x.scheduled_in ? ` (scheduled at the gate ${both(ms(x.scheduled_in), dtz)}${x.arrival_delay != null ? `: ${late(x.arrival_delay)}` : ''})` : ''}. Arrives at ${gateD}.`;
+    if (x.cancelled) out.push('CANCELLED, by FlightAware\'s record.');
+    else if (x.actual_in) out.push(`It has arrived: landed at ${both(ms(x.actual_on) ?? ms(x.actual_in), dtz)} and reached the gate at ${both(ms(x.actual_in), dtz)}${x.arrival_delay != null ? `, ${late(x.arrival_delay)}` : ''}. ${gateD}.`);
+    else if (x.actual_on) out.push(`It has landed, at ${both(ms(x.actual_on), dtz)}${x.estimated_in ? `, and should be at the gate at ${both(ms(x.estimated_in), dtz)}` : ''}. ${gateD}.`);
+    else if (x.actual_off) {
+      out.push(`In the air: took off at ${both(ms(x.actual_off), otz)}${gateO ? ` from ${gateO}` : ''}${x.departure_delay != null ? `, leaving the gate ${late(x.departure_delay)}` : ''}.${x.progress_percent != null ? ` About ${x.progress_percent}% of the way${x.route_distance ? ` along a ${Number(x.route_distance).toLocaleString('en-US')} mile route` : ''}.` : ''}${x.diverted ? ' DIVERTED.' : ''}`);
+      try {
+        const p = (await faGet(cfg, `/flights/${encodeURIComponent(x.fa_flight_id)}/position`, 0.01))?.last_position;
+        if (p?.latitude != null) out.push(`Position at ${when(ms(p.timestamp))}: ${p.latitude.toFixed(1)}, ${p.longitude.toFixed(1)} (name the region loosely from that), ${(p.altitude * 100).toLocaleString('en-US')} feet${p.altitude_change === 'C' ? ', climbing' : p.altitude_change === 'D' ? ', descending' : ''}, ${Math.round(p.groundspeed * 1.151)} mph. This position is ${FA_FIX[p.update_type] ?? 'of an unstated kind'}.`);
+      } catch { out.push('Its position could not be had just now.'); }
+      out.push(arrive());
+    } else out.push(`Not left yet. ${x.actual_out ? `It left the gate at ${both(ms(x.actual_out), otz)} and has not taken off` : `Leaves the gate at ${both(ms(x.estimated_out) ?? dep(x), otz)} by the current estimate${x.departure_delay != null ? ` (${late(x.departure_delay)})` : ''}`}${gateO ? `, ${gateO}` : ', gate not posted yet'}. ${arrive()}`);
+    const plane = [x.aircraft_type, x.registration].filter(Boolean).join(', '); if (plane) out.push(`Aircraft: ${plane}.`);
+    out.push(`Source: FlightAware, checked ${when(now)}. Go by these times, not by any one-word status.`);
+    const us = [o, d].filter((p) => /^(K|PH|PA)/.test(p?.code_icao ?? '') && p.code_iata).map((p) => p.code_iata), faa = await faaDelays(us); if (faa) out.push(faa);
+    const text = out.join(' ');
+    try { for (const k of new Set([f, x.ident_iata, x.ident_icao].filter(Boolean))) seen[`FA:${k}`] = { t: now, text }; for (const k of Object.keys(seen)) if (now - seen[k].t > 2 * FLIGHT_KEEP && !seen[k].sched) delete seen[k]; fs.writeFileSync(FLIGHTS_FILE + '.tmp', JSON.stringify(seen, null, 2), { mode: 0o600 }); fs.renameSync(FLIGHTS_FILE + '.tmp', FLIGHTS_FILE); } catch {}
+    return keep(text);
+  } catch (e) {
+    // nothing else is asked: say so, and hand over what was known last, with its time, to be passed on as old news
+    const was = seen[`FA:${f}`], old = Object.values(seen).find((s) => s.sched && (s.iata === f || seen[f] === s));
+    const lastKnown = was ? `Last known details, from ${when(was.t)}, which are NOT current: ${was.text}`
+      : old ? `Last known details, which are NOT current: ${old.lat != null ? `position at ${when(old.t)}${old.projected ? ' (a projection, not a live signal)' : ''}: ${old.lat.toFixed(1)}, ${old.lon.toFixed(1)}, ${Number(old.alt).toLocaleString('en-US')} feet. ` : ''}As checked at ${when(old.sched.checked)} (${old.sched.source}): ${old.sched.note}` : 'Nothing is on record for it from earlier.';
+    return `Cannot check ${f} right now: ${e.message}. Say that you cannot check at the moment. ${lastKnown} Give those only with their time, as what was known then, and do not work out a current position or time from them.`;
+  }
+}
+async function runFlight(input, cfg = {}) {
   const f = String(input.flight ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!/^[A-Z0-9]{2,3}\d{1,4}[A-Z]?$/.test(f) || !/[A-Z]/.test(f.slice(0, 3))) return 'error: give the flight as an airline code and a number, like UA1105';
+  if (cfg.flightaware) return runFlightFA(f, cfg);
   const get = async (url) => { const r = await fetch(url, { headers: FLIGHT_UA, signal: AbortSignal.timeout(15000) }); if (r.status === 404 || r.status === 400) return null; if (!r.ok) throw new Error(`flight data answered ${r.status}`); return r.json(); };
   // a number with a two-character airline code (BA7) is turned into the three-letter callsign planes fly under (BAW7): short ones are refused otherwise
   let icao = f;
   if (!/^[A-Z]{3}\d/.test(f)) { const line = (await get(`https://api.adsbdb.com/v0/airline/${f.slice(0, 2)}`))?.response; if (Array.isArray(line) && line[0]?.icao) icao = line[0].icao + f.slice(2); }
   const route = ((await get(`https://api.adsbdb.com/v0/callsign/${icao}`)) ?? (icao !== f ? await get(`https://api.adsbdb.com/v0/callsign/${f}`) : null))?.response?.flightroute ?? null;
   const callsign = route?.callsign_icao || icao;
-  const ac = ((await get(`https://api.adsb.lol/v2/callsign/${callsign}`))?.ac ?? []).filter((a) => a.lat != null && a.lon != null).sort((a, b) => (a.seen_pos ?? 99) - (b.seen_pos ?? 99))[0];
-  if (!route && !ac) return `nothing known about a flight ${f}: no route on record and nothing in the air under that number. check the number, or use web search.`;
+  const seen = flightsSeen(), last = seen[callsign] && Date.now() - seen[callsign].t < FLIGHT_KEEP ? seen[callsign] : null;
+  const ac = await flightLive(get, callsign, last?.hex);
+  if (ac) {
+    seen[callsign] = { t: Date.now() - (ac.seen_pos ?? 0) * 1000, lat: ac.lat, lon: ac.lon, alt: ac.alt_baro, gs: ac.gs ?? null, rate: ac.baro_rate ?? ac.geom_rate ?? 0, hex: ac.hex || last?.hex || null, reg: ac.r || last?.reg || null, type: ac.t || last?.type || null, sched: last?.sched };
+    for (const k of Object.keys(seen)) if (Date.now() - seen[k].t > FLIGHT_KEEP) delete seen[k];
+    try { fs.writeFileSync(FLIGHTS_FILE + '.tmp', JSON.stringify(seen, null, 2), { mode: 0o600 }); fs.renameSync(FLIGHTS_FILE + '.tmp', FLIGHTS_FILE); } catch {}
+  }
+  if (!route && !ac && !last) return `nothing known about a flight ${f}: no route on record and nothing in the air under that number. check the number, or use web search.`;
   const port = (p) => `${p.municipality || p.name} (${p.iata_code || p.icao_code})`;
   const out = [`${route?.callsign_iata || f}${route?.airline?.name ? `, ${route.airline.name}` : ''}${route ? `: usually flies ${port(route.origin)} to ${port(route.destination)}` : ': no route on record for this number'}.`];
-  if (!ac) out.push(`Not in the air or on the ground with its transponder on right now, as far as this can see: it has not started up yet (a plane usually appears at the gate in the last hour before it leaves), has already landed and shut down, or is out of range (over an ocean). This tool has no timetable. The usual departure time can be had from a web search for "${route?.callsign_iata || f} flight schedule", but a search result is the regular timetable, often weeks old, not today's status: say so, and never present it as a live delay or an on-time confirmation.`);
+  if (!ac && last) out.push(flightGap(last, route, port));
+  else if (!ac) out.push(`Not in the air or on the ground with its transponder on right now, as far as this can see: it has not started up yet (a plane usually appears at the gate in the last hour before it leaves), has already landed and shut down, or is out of range (over an ocean). This tool has no timetable. The usual departure time can be had from a web search for "${route?.callsign_iata || f} flight schedule", but a search result is the regular timetable, often weeks old, not today's status: say so, and never present it as a live delay or an on-time confirmation.`);
   else {
     const o = route?.origin, d = route?.destination;
     const fromO = o ? miles(ac.lat, ac.lon, o.latitude, o.longitude) : null, toD = d ? miles(ac.lat, ac.lon, d.latitude, d.longitude) : null;
@@ -238,13 +367,17 @@ async function runFlight(input) {
       const rate = ac.baro_rate ?? ac.geom_rate ?? 0, mph = Math.round((ac.gs ?? 0) * 1.151);
       out.push(`In the air now: ${Math.round(ac.alt_baro).toLocaleString('en-US')} feet and ${rate > 400 ? 'climbing' : rate < -400 ? 'descending' : 'level'}, ${mph} mph over the ground.`);
       if (toD != null) {
-        const mins = mph > 120 ? Math.round(toD / mph * 60 + 8) : null;     // straight line at this speed, plus a little for the approach
-        out.push(`${Math.round(toD).toLocaleString('en-US')} miles from ${port(d)}${fromO != null ? `, ${Math.round(fromO).toLocaleString('en-US')} from ${port(o)}` : ''}.${mins != null ? ` At this speed it lands in about ${mins >= 90 ? `${Math.floor(mins / 60)} h ${mins % 60} min` : `${mins} minutes`}, around ${when(Date.now() + mins * 60e3)} (an estimate from distance and speed, not the airline's time).` : ''}`);
+        const eta = mph > 120 ? landing(toD, mph) : null, span = (m) => m >= 90 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} minutes`;
+        out.push(`${Math.round(toD).toLocaleString('en-US')} miles from ${port(d)}${fromO != null ? `, ${Math.round(fromO).toLocaleString('en-US')} from ${port(o)}` : ''}.${!eta ? '' : eta[1] - eta[0] < 20 ? ` At this speed it lands in about ${span(eta[0])}, around ${when(Date.now() + eta[0] * 60e3)} (an estimate from distance and speed, not the airline's time).` : ` It should land in ${span(eta[0])} to ${span(eta[1])}, between ${when(Date.now() + eta[0] * 60e3)} and ${when(Date.now() + eta[1] * 60e3)}: an estimate from distance and speed, not the airline's time, and a range because the real route is longer than the straight line and the winds change. Give it as a range.`}`);
       } else out.push(`Position: ${ac.lat.toFixed(2)}, ${ac.lon.toFixed(2)}.`);
     }
     if (plane) out.push(`Aircraft: ${plane}.`);
     if (route) out.push('The route is the usual one for this flight number; if the position makes no sense for it, today is different.');
   }
+  // sched: what the airline's side said about this flight, read once by hand or by another tool and kept beside the last
+  // sighting in flights.json: { eta, source, checked, note }. it does not update by itself, so it is passed on with its time
+  const sched = (ac ? seen[callsign] : last)?.sched;
+  if (sched?.checked && Date.now() - (sched.eta ?? sched.checked) < 6 * 3600e3) out.push(`Airline information, from ${sched.source || 'a flight status page'}, checked at ${when(sched.checked)}: ${sched.note || ''}${sched.eta ? ` Estimated arrival ${when(sched.eta)}.` : ''} Use this arrival time, not one worked out from distance and speed, and say that it is the airline's estimate and when it was checked: it was read once and does not update here. If the live position clearly disagrees with it, or the plane is seen landing, go with what is newer.`);
   const us = [route?.origin, route?.destination].filter((p) => p?.country_iso_name === 'US' && p.iata_code).map((p) => p.iata_code);
   const faa = await faaDelays(us);
   if (faa) out.push(faa);
@@ -1001,7 +1134,7 @@ async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = fa
     ...(t ? MEMORY_TOOLS : []),
     ...(t && cfg.tasks ? [TASK_TOOL(cfg)] : []),
     ...(task?.repeat ? [TASK_UPDATE_TOOL] : []),
-    ...(cfg.flights ? [FLIGHT_TOOL] : []),
+    ...(cfg.flights ? [cfg.flightaware ? FLIGHT_TOOL_FA : FLIGHT_TOOL] : []),
     ...(chatCfg.judge ? [TUNE_TOOL] : []),
     ...(chatCfg.react && canReact ? [REACTIONS_TOOL] : []),
     ...(canReact ? [REACT_TOOL] : []),
@@ -1053,7 +1186,7 @@ async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = fa
         out = b.name === 'react' ? (canReact ? runReact(chatCfg, messages, b.input ?? {}, dry) : 'error: reactions are off')
           : b.name === 'edit_message' ? (canReact && cfg.edits ? runEdit(chatCfg, cfg, messages, b.input ?? {}, dry) : 'error: editing is off')
           : ['add_to_list', 'remove_from_list', 'clear_list'].includes(b.name) ? (t && cfg.lists ? runListTool(t, cfg, b.name, b.input ?? {}, asker) : 'error: lists are off')
-          : b.name === 'flight_status' ? (cfg.flights ? await runFlight(b.input ?? {}) : 'error: that tool is off')
+          : b.name === 'flight_status' ? (cfg.flights ? await runFlight(b.input ?? {}, cfg) : 'error: that tool is off')
           : b.name === 'task_update' ? (() => {
             if (!task?.repeat) return 'error: no repeating task is being run';
             if (dry) return `(dry run) would ${b.input?.done ? 'end the task' : 'save the note'}`;
