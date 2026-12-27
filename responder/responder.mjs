@@ -198,9 +198,12 @@ const miles = (a, b, c, d) => { const r = Math.PI / 180, x = Math.sin((c - a) * 
 async function runFlight(input) {
   const f = String(input.flight ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!/^[A-Z0-9]{2,3}\d{1,4}[A-Z]?$/.test(f) || !/[A-Z]/.test(f.slice(0, 3))) return 'error: give the flight as an airline code and a number, like UA1105';
-  const get = async (url) => { const r = await fetch(url, { headers: FLIGHT_UA, signal: AbortSignal.timeout(15000) }); if (r.status === 404) return null; if (!r.ok) throw new Error(`flight data answered ${r.status}`); return r.json(); };
-  const route = (await get(`https://api.adsbdb.com/v0/callsign/${f}`))?.response?.flightroute ?? null;
-  const callsign = route?.callsign_icao || f;
+  const get = async (url) => { const r = await fetch(url, { headers: FLIGHT_UA, signal: AbortSignal.timeout(15000) }); if (r.status === 404 || r.status === 400) return null; if (!r.ok) throw new Error(`flight data answered ${r.status}`); return r.json(); };
+  // a number with a two-character airline code (BA7) is turned into the three-letter callsign planes fly under (BAW7): short ones are refused otherwise
+  let icao = f;
+  if (!/^[A-Z]{3}\d/.test(f)) { const line = (await get(`https://api.adsbdb.com/v0/airline/${f.slice(0, 2)}`))?.response; if (Array.isArray(line) && line[0]?.icao) icao = line[0].icao + f.slice(2); }
+  const route = ((await get(`https://api.adsbdb.com/v0/callsign/${icao}`)) ?? (icao !== f ? await get(`https://api.adsbdb.com/v0/callsign/${f}`) : null))?.response?.flightroute ?? null;
+  const callsign = route?.callsign_icao || icao;
   const ac = ((await get(`https://api.adsb.lol/v2/callsign/${callsign}`))?.ac ?? []).filter((a) => a.lat != null && a.lon != null).sort((a, b) => (a.seen_pos ?? 99) - (b.seen_pos ?? 99))[0];
   if (!route && !ac) return `nothing known about a flight ${f}: no route on record and nothing in the air under that number. check the number, or use web search.`;
   const port = (p) => `${p.municipality || p.name} (${p.iata_code || p.icao_code})`;
