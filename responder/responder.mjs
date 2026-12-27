@@ -78,6 +78,9 @@ const DEFAULTS = {
   edits: true,                 // the bot may edit its own messages from the last 15 minutes (same chats as tapbacks)
   memory: true,                // per-thread notes and reminders, kept on disk
   max_notes: 60,               // per thread
+  tasks: true,                 // scheduled tasks: something the bot works out and does at a set time, once or repeating (needs memory)
+  task_min_minutes: 15,        // the shortest gap between runs of a task that repeats every so many minutes
+  flights: true,               // live flight status from adsbdb.com (the route) and adsb.lol (where the plane is now); no key
   max_reminders: 20,           // pending, per thread
   own_account: false,          // true when messages is signed into the frog's own account: every sent message is the frog's
   chats: {},                   // name -> { about, title, people: { "<handle>": "Name" }, always: false, judge: false, max_replies_per_hour }
@@ -166,8 +169,63 @@ const MEMORY_TOOLS = [
       text: str('What to remind about, written as the message that will be sent, at most 300 characters.'),
       for: str('The name of the person the reminder is for, as it appears in the transcript.'),
       repeat: { type: 'string', enum: ['none', 'daily', 'weekdays', 'weekly', 'monthly', 'yearly'], description: 'How often it repeats after the first time. none = once. weekdays = Monday to Friday. weekly, monthly and yearly repeat on the same weekday, day of the month or date as "when". Use none unless a repeating reminder was asked for.' } }),
-  tool('cancel_reminder', 'Cancel a pending reminder. A repeating reminder stops for good.', { id: str('The id of the reminder, as shown in your pending reminders (for example r2).') }),
+  tool('cancel_reminder', 'Cancel a pending reminder or scheduled task. A repeating one stops for good.', { id: str('The id of the reminder or task, as shown in your pending reminders (for example r2 or t3).') }),
 ];
+// scheduled tasks. a reminder sends fixed words; a task is an instruction the bot carries out when it comes due,
+// with its tools, and then says what it found. not strict (see TUNE_TOOL); runMemoryTool checks the input
+const TASK_REPEATS = ['none', 'daily', 'weekdays', 'weekly', 'monthly', 'yearly', 'every'];
+const TASK_TOOL = (cfg) => Object.assign(tool('schedule_task', `Schedule something for you to do in this chat at a future time, once or on a repeating schedule. Unlike a reminder, whose words are fixed now, a task is carried out when it comes due: you are run again with your tools, the instruction, and a note you left yourself last time, and what you answer is sent to the chat. Use it when what to say has to be worked out at the time: a greeting that changes each time (the 2nd, then 3rd month anniversary), or something to check and report (a flight every 30 minutes until it lands, the weather each morning, a train line before the commute). Use set_reminder instead when fixed words are enough. Then confirm in a few words what will happen and when.`, {
+  instruction: str('What to do each time it runs, written for yourself to follow later with no other context: every name, date, flight number and fact needed, what to report, and when to stay quiet. At most 500 characters.'),
+  when: str('The first time to run it: an ISO 8601 date and time with a UTC offset, for example 2026-12-24T09:00:00-05:00.'),
+  repeat: { type: 'string', enum: TASK_REPEATS, description: `none = once. daily, weekdays, weekly, monthly, yearly repeat on the same time of day, weekday, day of the month or date as "when". every = every every_minutes minutes (at least ${cfg.task_min_minutes}), for following something over a few hours or days.` },
+  every_minutes: { type: 'integer', description: 'Only for repeat "every": the gap between runs, in minutes. 0 otherwise.' },
+  until: str('For a repeating task, when it should stop: an ISO 8601 date and time with a UTC offset. Required for repeat "every" (at most 7 days after "when"). Empty string for a task that repeats with no end.'),
+  for: str('The name of the person who asked for it, as it appears in the transcript.'),
+}), { strict: false });
+// only while a task is being run
+const TASK_UPDATE_TOOL = Object.assign(tool('task_update', 'While carrying out a scheduled task: leave yourself a note for the next run, or end the task. The note replaces the last one. Use it every run of a repeating check, so next time you can tell what has changed and what you already said.', {
+  note: str('What you found and what you told the chat this time, in at most 300 characters. Empty string to leave the note as it is.'),
+  done: { type: 'boolean', description: 'true only when the whole task is over for good (the flight has landed, the thing it waited for has happened): it is then removed and never runs again. Never true just to skip this one run, and never for a task meant to go on repeating (a monthly greeting, a daily check). false otherwise.' },
+}), { strict: false });
+
+// live flight status. adsbdb.com knows the usual route of a flight number; adsb.lol says where that plane is right now.
+// neither needs a key, and neither has timetables: scheduled times, delays and gates are for a web search
+const FLIGHT_TOOL = Object.assign(tool('flight_status', 'See where a flight is right now, live: its route, whether it is in the air, its altitude and speed, how far it is from its destination and about when it will land. It knows flights by number only and has no timetable: for scheduled times, delays, gates or a cancellation, or a flight that has not taken off yet, also use web search. Flights by a regional partner may fly under another number and not be found.', {
+  flight: str('The flight number: airline code and number, for example "UA1105", "B6 23" or "DAL402". Work the code out from the airline name if that is what you were given.'),
+}), { strict: false });
+const FLIGHT_UA = { 'user-agent': 'frog-messenger/1.0 (flight status)' };
+const miles = (a, b, c, d) => { const r = Math.PI / 180, x = Math.sin((c - a) * r / 2) ** 2 + Math.cos(a * r) * Math.cos(c * r) * Math.sin((d - b) * r / 2) ** 2; return 7918 * Math.asin(Math.sqrt(x)); };
+async function runFlight(input) {
+  const f = String(input.flight ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!/^[A-Z0-9]{2,3}\d{1,4}[A-Z]?$/.test(f) || !/[A-Z]/.test(f.slice(0, 3))) return 'error: give the flight as an airline code and a number, like UA1105';
+  const get = async (url) => { const r = await fetch(url, { headers: FLIGHT_UA, signal: AbortSignal.timeout(15000) }); if (r.status === 404) return null; if (!r.ok) throw new Error(`flight data answered ${r.status}`); return r.json(); };
+  const route = (await get(`https://api.adsbdb.com/v0/callsign/${f}`))?.response?.flightroute ?? null;
+  const callsign = route?.callsign_icao || f;
+  const ac = ((await get(`https://api.adsb.lol/v2/callsign/${callsign}`))?.ac ?? []).filter((a) => a.lat != null && a.lon != null).sort((a, b) => (a.seen_pos ?? 99) - (b.seen_pos ?? 99))[0];
+  if (!route && !ac) return `nothing known about a flight ${f}: no route on record and nothing in the air under that number. check the number, or use web search.`;
+  const port = (p) => `${p.municipality || p.name} (${p.iata_code || p.icao_code})`;
+  const out = [`${route?.callsign_iata || f}${route?.airline?.name ? `, ${route.airline.name}` : ''}${route ? `: usually flies ${port(route.origin)} to ${port(route.destination)}` : ': no route on record for this number'}.`];
+  if (!ac) out.push('Not in the air right now as far as this can see: it has not taken off yet, has already landed, or is out of range (over an ocean). For scheduled times, a delay or a cancellation, use web search.');
+  else {
+    const o = route?.origin, d = route?.destination;
+    const fromO = o ? miles(ac.lat, ac.lon, o.latitude, o.longitude) : null, toD = d ? miles(ac.lat, ac.lon, d.latitude, d.longitude) : null;
+    const plane = [ac.t, ac.r].filter(Boolean).join(', ');
+    if (ac.alt_baro === 'ground') {
+      out.push(`On the ground now${toD != null && toD < 6 ? ` at ${port(d)}: it has landed` : fromO != null && fromO < 6 ? ` at ${port(o)}: it has not taken off yet` : ''}${ac.gs > 3 ? `, moving at ${Math.round(ac.gs * 1.151)} mph (taxiing or on the runway)` : ''}.`);
+    } else {
+      const rate = ac.baro_rate ?? ac.geom_rate ?? 0, mph = Math.round((ac.gs ?? 0) * 1.151);
+      out.push(`In the air now: ${Math.round(ac.alt_baro).toLocaleString('en-US')} feet and ${rate > 400 ? 'climbing' : rate < -400 ? 'descending' : 'level'}, ${mph} mph over the ground.`);
+      if (toD != null) {
+        const mins = mph > 120 ? Math.round(toD / mph * 60 + 8) : null;     // straight line at this speed, plus a little for the approach
+        out.push(`${Math.round(toD).toLocaleString('en-US')} miles from ${port(d)}${fromO != null ? `, ${Math.round(fromO).toLocaleString('en-US')} from ${port(o)}` : ''}.${mins != null ? ` At this speed it lands in about ${mins >= 90 ? `${Math.floor(mins / 60)} h ${mins % 60} min` : `${mins} minutes`}, around ${when(Date.now() + mins * 60e3)} (an estimate from distance and speed, not the airline's time).` : ''}`);
+      } else out.push(`Position: ${ac.lat.toFixed(2)}, ${ac.lon.toFixed(2)}.`);
+    }
+    if (plane) out.push(`Aircraft: ${plane}.`);
+    if (route) out.push('The route is the usual one for this flight number; if the position makes no sense for it, today is different.');
+  }
+  return out.join(' ');
+}
+
 
 // the grocery tool: posts the list to the configured endpoint and hands back the lines in the order it returns.
 // the request carries the list and nothing else: no names, no chat, no handles
@@ -268,8 +326,10 @@ function nextDue(x, after = Date.now()) {
     else if (x.repeat === 'weekly') d.setDate(d.getDate() + 7);
     else if (x.repeat === 'monthly') { const dom = x.dom || d.getDate(); d.setDate(1); d.setMonth(d.getMonth() + 1); d.setDate(Math.min(dom, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate())); }
     else if (x.repeat === 'yearly') d.setFullYear(d.getFullYear() + 1);
+    else if (x.repeat === 'every' && x.every > 0) d.setTime(d.getTime() + Math.max(1, Math.ceil((after - d.getTime() + 1) / (x.every * 60e3))) * x.every * 60e3);
     else return null;
   }
+  if (x.until && d.getTime() > x.until) return null;      // a task with an end
   return d.getTime() > after ? d.getTime() : null;
 }
 
@@ -684,9 +744,30 @@ function runMemoryTool(t, cfg, name, input) {
     t.reminders.push(rm); t.save();
     return `scheduled as ${rm.id} for ${when(due)}${repeat !== 'none' ? `, repeating ${repeat}` : ''}`;
   }
+  if (name === 'schedule_task') {
+    if (!cfg.tasks) return 'error: that tool is off';
+    const iso = (v) => (/([zZ]|[+-]\d\d:?\d\d)$/.test(String(v)) ? Date.parse(v) : NaN);
+    const due = iso(input.when), text = clip(input.instruction, 500), repeat = TASK_REPEATS.includes(input.repeat) ? input.repeat : 'none';
+    if (!Number.isFinite(due)) return 'error: "when" must be an ISO 8601 date and time with a UTC offset';
+    if (!text) return 'error: empty instruction';
+    if (due < Date.now() + 30e3) return `error: that time (${when(due)}) is not in the future. the current time is ${when(Date.now())}`;
+    if (due > Date.now() + 366 * 864e5) return 'error: the first run can be at most a year ahead';
+    if (t.reminders.length >= cfg.max_reminders) return `error: this thread already has ${cfg.max_reminders} pending reminders and tasks`;
+    const every = Math.round(Number(input.every_minutes) || 0), until = input.until ? iso(input.until) : null;
+    if (input.until && !Number.isFinite(until)) return 'error: "until" must be an ISO 8601 date and time with a UTC offset, or empty';
+    if (until != null && until <= due) return 'error: "until" must be after "when"';
+    if (repeat === 'every') {
+      if (every < cfg.task_min_minutes) return `error: every_minutes must be at least ${cfg.task_min_minutes}`;
+      if (until == null || until > due + 7 * 864e5) return 'error: a task that repeats every so many minutes needs an "until" at most 7 days after "when"';
+    }
+    const task = { id: nextId(t.reminders, 't'), task: true, due, text: noFrog(text), for: clip(input.for, 60), created: Date.now(), runs: 0,
+      ...(repeat !== 'none' ? { repeat, dom: new Date(due).getDate() } : {}), ...(repeat === 'every' ? { every } : {}), ...(until != null && repeat !== 'none' ? { until } : {}) };
+    t.reminders.push(task); t.save();
+    return `scheduled as ${task.id}, first run ${when(due)}${repeat === 'every' ? `, then every ${every} minutes` : repeat !== 'none' ? `, repeating ${repeat}` : ''}${task.until ? ` until ${when(task.until)}` : ''}`;
+  }
   if (name === 'cancel_reminder') {
     const i = t.reminders.findIndex((x) => x.id === input.id);
-    if (i < 0) return `error: no pending reminder with id ${input.id}`;
+    if (i < 0) return `error: no pending reminder or task with id ${input.id}`;
     t.reminders.splice(i, 1); t.save(); return 'cancelled';
   }
   return `error: unknown tool ${name}`;
@@ -695,20 +776,20 @@ function runMemoryTool(t, cfg, name, input) {
 // what the model is shown about the thread's stored state, with the current time
 function threadContext(t, cfg) {
   const notes = t.notes.length ? t.notes.map((n) => `${n.id} (${new Date(n.at).toISOString().slice(0, 10)}): ${n.text}`).join('\n') : '(none yet)';
-  const rems = t.reminders.length ? [...t.reminders].sort((a, b) => a.due - b.due).map((x) => `${x.id}: ${when(x.due)}${x.repeat ? ` (next time; repeats ${x.repeat})` : ''}, for ${x.for || 'the chat'}: ${x.text}`).join('\n') : '(none)';
+  const rems = t.reminders.length ? [...t.reminders].sort((a, b) => a.due - b.due).map((x) => `${x.id}: ${x.task ? 'task, ' : ''}${when(x.due)}${x.repeat ? ` (next time; repeats ${x.repeat === 'every' ? `every ${x.every} minutes` : x.repeat}${x.until ? ` until ${when(x.until)}` : ''})` : ''}, for ${x.for || 'the chat'}: ${x.text}`).join('\n') : '(none)';
   // local time only: a utc timestamp beside it invites mixing up the day. say outright which night it is after midnight
   const now = new Date(), day = (d) => d.toLocaleDateString('en-US', { timeZone: TZ, weekday: 'long' });
   const hour = Number(now.toLocaleString('en-US', { timeZone: TZ, hour: 'numeric', hour12: false })) % 24;
   const off = -now.getTimezoneOffset(), iso = new Date(now.getTime() + off * 60e3).toISOString().slice(0, 19) + (off < 0 ? '-' : '+') + String(Math.floor(Math.abs(off) / 60)).padStart(2, '0') + ':' + String(Math.abs(off) % 60).padStart(2, '0');
   const night = hour < 5 ? ` It is the early hours of ${day(now)}: people still awake would call this ${day(new Date(now.getTime() - 864e5))} night, and "tomorrow" may mean later today.` : '';
-  return `Current time: ${when(now.getTime())} (${iso}, time zone ${TZ}).${night}\n\nYour notes from earlier conversations in this thread:\n<notes>\n${notes}\n</notes>\n\nPending reminders in this thread:\n<reminders>\n${rems}\n</reminders>${cfg?.lists ? `\n\nThis chat's shared list (${t.list.length} item${t.list.length === 1 ? '' : 's'}):\n<list>\n${t.list.length ? t.list.map((x) => x.text).join('\n') : '(empty)'}\n</list>` : ''}`;
+  return `Current time: ${when(now.getTime())} (${iso}, time zone ${TZ}).${night}\n\nYour notes from earlier conversations in this thread:\n<notes>\n${notes}\n</notes>\n\nPending reminders and scheduled tasks in this thread:\n<reminders>\n${rems}\n</reminders>${cfg?.lists ? `\n\nThis chat's shared list (${t.list.length} item${t.list.length === 1 ? '' : 's'}):\n<list>\n${t.list.length ? t.list.map((x) => x.text).join('\n') : '(empty)'}\n</list>` : ''}`;
 }
 
 // send any reminders that have come due. a reminder is sent once; if the mac
 // was off or replies were switched off, it goes out late, unless more than a day late
 function fireReminders(chat, chatCfg) {
   const t = thread(chat);
-  const due = t.reminders.filter((x) => x.due <= Date.now());
+  const due = t.reminders.filter((x) => !x.task && x.due <= Date.now());
   if (!due.length || fs.existsSync(OFF)) return;
   for (const x of due.sort((a, b) => a.due - b.due)) {
     // drop it (or move a repeating one on to its next time) first: never send twice
@@ -723,6 +804,35 @@ function fireReminders(chat, chatCfg) {
     catch (e) { log(chat, `reminder ${x.id} failed to send and is lost:`, e.message); }
   }
 }
+
+// run any scheduled tasks that have come due: the bot is asked to carry the instruction out, and what it answers is sent.
+// like a reminder, a task is moved on (or dropped) before it runs, so a failure never makes it run twice
+async function fireTasks(client, chat, chatCfg, cfg) {
+  const t = thread(chat);
+  const due = t.reminders.filter((x) => x.task && x.due <= Date.now());
+  if (!due.length || fs.existsSync(OFF)) return;
+  for (const x of due.sort((a, b) => a.due - b.due)) {
+    const next = x.repeat ? nextDue(x) : null, runs = (x.runs || 0) + 1;
+    t.reminders = next ? t.reminders.map((y) => (y.id === x.id ? { ...y, due: next, runs } : y)) : t.reminders.filter((y) => y.id !== x.id);
+    t.save();
+    if (Date.now() - x.due > 864e5) { log(chat, `skipped task ${x.id}, more than a day late:`, x.text); continue; }
+    try {
+      const recent = read(chat).filter((m) => m.id > (chatCfg.context_after || 0)).slice(-cfg.context_messages);
+      const reply = await compose(client, chat, chatCfg, cfg, recent, [], { task: { ...x, runs, next } });
+      if (!reply) { log(chat, `task ${x.id} ran (${runs}) and had nothing to say`); continue; }
+      if (fs.existsSync(OFF)) { log(chat, 'switched off before sending'); continue; }
+      for (const [i, part] of reply.split('\n\n').entries()) { if (i) await new Promise((r) => setTimeout(r, 1200)); send(chat, part); }
+      log(chat, `task ${x.id} ran (${runs}):`, String(reply));
+    } catch (e) { log(chat, `task ${x.id} failed:`, describe(e)); }
+  }
+}
+const taskBrief = (task) => [
+  `A scheduled task is due now, and this request is to carry it out. Nobody has just spoken to you: no line in the transcript is marked >>, and the transcript is only there so you know what has been said lately.`,
+  `Task ${task.id}, asked for by ${task.for || 'someone here'} on ${when(task.created)}${task.repeat ? `, repeating ${task.repeat === 'every' ? `every ${task.every} minutes` : task.repeat}${task.until ? ` until ${when(task.until)}` : ''}` : ', to run once'}. This is run number ${task.runs}${task.repeat ? (task.next ? `; the next is ${when(task.next)}` : '; this is the last one') : ''}.`,
+  `The instruction, as you wrote it down then:\n<task>\n${task.text}\n</task>`,
+  task.repeat ? `Your note from the last run:\n<note>\n${task.note || '(none: this is the first run, or you left none)'}\n</note>` : '',
+  `Do it now, with your tools where it needs them, and answer with the message to send to the chat, written the way you always write here. Do not mention that this is a scheduled task or a run. If this run has nothing worth sending (a repeating check where nothing has changed since your note), answer with exactly NO_REPLY.${task.repeat ? ' Before answering, save a note for next time with task_update, and set done when the task has no reason to run again.' : ''}`,
+].filter(Boolean).join('\n\n');
 
 function read(chat, after, { limit, search } = {}) {
   const args = ['--read', chat, '--json'];
@@ -817,12 +927,14 @@ function systemPrompt(chat, chatCfg, cfg) {
       canAlbum ? 'search and send photos from this chat\'s own album' : '',
       cfg.history ? 'search this chat\'s older messages' : '',
       cfg.weather ? 'get the weather for a place' : '',
+      cfg.flights ? 'see where a flight is right now and about when it lands' : '',
       cfg.subway ? 'check subway service' : '',
       cfg.bus || cfg.bus_alerts_url ? 'check bus service' : '',
       cfg.sky_url ? 'see the colour of the sky over NYC' : '',
       cfg.subway_arrivals ? 'see the next trains at a subway station' : '',
       cfg.memory ? 'keep notes about this thread' : '',
       cfg.memory && cfg.lists ? 'keep a shared list for this chat' : '',
+      cfg.memory && cfg.tasks ? 'schedule a task for yourself to carry out later, once or repeating (a changing greeting, a check to report on: schedule_task)' : '',
       cfg.memory ? 'set reminders (one-off or repeating) that are delivered to this chat' : '',
       canReact ? 'add tapbacks to messages here' : '',
       canReact && cfg.edits ? 'edit your own recent messages' : '',
@@ -852,7 +964,7 @@ function transcript(messages, targets, chatCfg, name = namer(chatCfg)) {
   return `Recent messages in the chat, oldest first, each with its number in square brackets. Lines marked >> were addressed to you and are the ones to answer. Lines in round brackets are reactions (tapbacks), not messages.\n\n<transcript>\n${lines.join('\n')}\n</transcript>`;
 }
 
-async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = false } = {}) {
+async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = false, task = null } = {}) {
   const t = cfg.memory ? thread(chat, dry) : null;
   const canReact = cfg.reactions && !!chatCfg.title && fs.existsSync(IMESSAGE_AX);
   const canPhoto = !!cfg.send_photos && !!cfg.own_account;      // a photo carries no frog in front of it, so only from the frog's own account
@@ -862,6 +974,9 @@ async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = fa
     // a page is only fetched if its address was in the chat or in a search result, never from what one of the tools below returned
     ...(cfg.web_fetch_max_uses > 0 ? [{ type: 'web_fetch_20260318', name: 'web_fetch', max_uses: cfg.web_fetch_max_uses, max_content_tokens: 15000, url_sources: { client_tool_results: { type: 'none' } } }] : []),
     ...(t ? MEMORY_TOOLS : []),
+    ...(t && cfg.tasks ? [TASK_TOOL(cfg)] : []),
+    ...(task?.repeat ? [TASK_UPDATE_TOOL] : []),
+    ...(cfg.flights ? [FLIGHT_TOOL] : []),
     ...(chatCfg.judge ? [TUNE_TOOL] : []),
     ...(chatCfg.react && canReact ? [REACTIONS_TOOL] : []),
     ...(canReact ? [REACT_TOOL] : []),
@@ -879,13 +994,13 @@ async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = fa
     ...(cfg.subway_arrivals ? [ARRIVALS_TOOL] : []),
   ];
   const name = namer(chatCfg);                                  // one for the whole reply, so "person 2" stays the same person
-  const asker = name(targets[targets.length - 1]);              // who a list item is recorded as added by
+  const asker = targets.length ? name(targets[targets.length - 1]) : (task?.for || 'the chat');              // who a list item is recorded as added by
   let sortedList = false;      // a sorted grocery list was fetched: the reply may be as long as the list
   const who = membersLine(chat, chatCfg);
   const photos = imageBlocks(messages, targets, cfg, name);
   const foundAlbum = new Map();                                    // what search_album last listed
   const foundPhotos = new Map(), sentPhotos = new Set();          // what find_photos last showed, and what has gone out this reply
-  const opening = `${t ? threadContext(t, cfg) + '\n\n' : ''}${who ? who + '\n\n' : ''}${transcript(messages, targets, chatCfg, name)}`;
+  const opening = `${t ? threadContext(t, cfg) + '\n\n' : ''}${who ? who + '\n\n' : ''}${transcript(messages, targets, chatCfg, name)}${task ? '\n\n' + taskBrief(task) : ''}`;
   const convo = [{ role: 'user', content: photos.length ? [{ type: 'text', text: opening }, ...photos] : opening }];
   let res;
   for (let i = 0; i < 8; i++) {
@@ -913,6 +1028,17 @@ async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = fa
         out = b.name === 'react' ? (canReact ? runReact(chatCfg, messages, b.input ?? {}, dry) : 'error: reactions are off')
           : b.name === 'edit_message' ? (canReact && cfg.edits ? runEdit(chatCfg, cfg, messages, b.input ?? {}, dry) : 'error: editing is off')
           : ['add_to_list', 'remove_from_list', 'clear_list'].includes(b.name) ? (t && cfg.lists ? runListTool(t, cfg, b.name, b.input ?? {}, asker) : 'error: lists are off')
+          : b.name === 'flight_status' ? (cfg.flights ? await runFlight(b.input ?? {}) : 'error: that tool is off')
+          : b.name === 'task_update' ? (() => {
+            if (!task?.repeat) return 'error: no repeating task is being run';
+            if (dry) return `(dry run) would ${b.input?.done ? 'end the task' : 'save the note'}`;
+            const i = t.reminders.findIndex((y) => y.id === task.id);
+            if (i < 0) return 'ok (the task has already ended)';
+            if (b.input?.done) { t.reminders.splice(i, 1); t.save(); return 'the task is ended and will not run again'; }
+            const note = String(b.input?.note ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+            if (note) { t.reminders[i].note = note; t.save(); }
+            return 'noted for the next run';
+          })()
           : b.name === 'set_reactions' ? (chatCfg.react && canReact ? runSetReactions(chat, b.input ?? {}, asker, dry) : 'error: that tool is off')
           : b.name === 'set_chattiness' ? (chatCfg.judge ? runTune(chat, b.input ?? {}, asker, dry) : 'error: that tool is off')
           : b.name === 'restaurant_grade' ? (cfg.restaurants_url ? await runRestaurants(cfg, b.input ?? {}) : 'error: that tool is off')
@@ -1044,6 +1170,7 @@ async function pass(client, state) {
     const st = (state.chats[chat] ??= { last_id: null, replies: [] });
     try {
       if (cfg.memory) fireReminders(chat, chatCfg);
+      if (cfg.memory && cfg.tasks) await fireTasks(client, chat, chatCfg, cfg);
       if (st.last_id == null) {              // first sight of a chat: start from now, never answer history
         const now = read(chat); st.last_id = now.length ? now[now.length - 1].id : 0;
         saveState(state); log(chat, 'watching from message', st.last_id); continue;
@@ -1270,7 +1397,7 @@ else if (cmd === 'notes') {
     const t = thread(chat);
     console.log(`${chat}: ${t.notes.length} notes, ${t.reminders.length} pending reminders, ${t.list.length} on the list`);
     for (const n of t.notes) console.log(`  ${n.id}  ${new Date(n.at).toISOString().slice(0, 10)}  ${n.text}`);
-    for (const x of [...t.reminders].sort((a, b) => a.due - b.due)) console.log(`  ${x.id}  ${when(x.due)}${x.repeat ? ` (${x.repeat})` : ''}  for ${x.for || 'the chat'}: ${x.text}`);
+    for (const x of [...t.reminders].sort((a, b) => a.due - b.due)) console.log(`  ${x.id}  ${x.task ? 'task  ' : ''}${when(x.due)}${x.repeat ? ` (${x.repeat === 'every' ? `every ${x.every} min` : x.repeat}${x.until ? `, until ${when(x.until)}` : ''})` : ''}  for ${x.for || 'the chat'}: ${x.text}${x.note ? `\n        last note: ${x.note}` : ''}`);
     for (const x of t.list) console.log(`  list  ${x.text}${x.by ? `  (${x.by})` : ''}`);
   }
 }
@@ -1286,6 +1413,15 @@ else if (cmd === 'try' && rest.length >= 2) {
   if (!chatCfg) { console.error(`no chat "${chat}" in ${CONFIG}`); process.exit(1); }
   const fake = { id: -1, time: Date.now() / 1000, from: config().own_account ? (Object.entries(chatCfg.people || {}).find(([, n]) => n === (chatCfg.owner || 'Leo'))?.[0] ?? 'someone trying it out') : 'me', text: rest.slice(1).join(' '), attachments: 0, reaction: false, reply_to: null, reply_to_me: false };
   const before = read(chat).slice(-cfg.context_messages);
+  // `try <chat> task:<instruction>` runs that as a scheduled task that has just come due (a daily one, on its first run)
+  const tk = /^task:\s*(.+)$/s.exec(fake.text.trim());
+  if (tk) {
+    try {
+      const reply = await compose(makeClient(), chat, chatCfg, cfg, before, [], { dry: true, task: { id: 't0', task: true, text: tk[1], for: chatCfg.owner || 'Leo', created: Date.now(), runs: 1, repeat: 'daily', next: Date.now() + 864e5 } });
+      console.log(reply ? reply.split('\n\n').map((p, i, a) => (a.length > 1 ? `[message ${i + 1} of ${a.length}, ${p.length} chars] ` : '') + p).join('\n') : '(it would send nothing this run)');
+    } catch (e) { console.error(`frog-messenger responder: ${describe(e)}`); process.exit(1); }
+    process.exit(0);
+  }
   // `try <chat> reaction:<kind>` pretends someone put that reaction on the frog's latest message
   const rk = /^reaction:(.+)$/.exec(fake.text.trim());
   if (rk) {

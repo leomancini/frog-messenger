@@ -86,6 +86,16 @@ each watched chat has its own folder, `~/.config/frog-messenger/threads/<chat>/`
 
 both are plain json you can read or edit by hand. set `"memory": false` in the config to turn the whole thing off. in a chat marked `"always": true` (a one-to-one chat) every message is answered, not only ones that address the frog. in a chat marked `"judge": true` the bot is shown every message and decides for itself whether to answer, staying quiet for most of them. to keep that cheap, a small model (`judge_model`, claude-haiku-5-5) first answers yes or no from the last `judge_context` (12) messages, and only a yes goes on to the full request; messages that name the frog skip the check. people in a judge chat can calibrate it by asking ("talk less", "jump in more", "only when we call you", "stay out of scheduling"): the bot saves a level (named, less, normal, more) and a short note in `threads/<chat>/judge.json`, and both the check and the reply follow it. at `named` no check is made at all.
 
+### scheduled tasks
+
+a reminder sends fixed words. a task (`schedule_task`) is an instruction the bot carries out when it comes due: it is run again with its tools, the instruction and a note it left itself last time, and what it answers is sent to the chat. that covers a greeting that changes each time ("wish them a happy anniversary on the 5th of every month, with the right number of months") and a check to report on ("track this flight every 30 minutes until it lands", "tell us each morning if the L is running").
+
+a task runs once, or repeats daily, on weekdays, weekly, monthly, yearly, or every so many minutes (at least `task_min_minutes`, 15, and for at most 7 days). a repeating task can stay quiet on a run where nothing changed, and can end itself when it is over. tasks are kept with the thread's reminders, count towards `max_reminders`, and are cancelled the same way. each run is a full request to the model, so a task every 15 minutes costs like 4 replies an hour. `"tasks": false` turns them off. `frog-messenger responder try <chat> "task: <instruction>"` shows what a run would send.
+
+### flights
+
+`flight_status` says where a flight is right now: its usual route (from [adsbdb.com](https://www.adsbdb.com)), and if it is in the air, its altitude, speed, distance from the destination and a landing time worked out from those (live position from [adsb.lol](https://adsb.lol)). neither needs a key. there is no timetable in it: scheduled times, delays, gates and cancellations come from web search, and a flight over an ocean may be out of range. `"flights": false` turns it off.
+
 ### photos and links
 
 photos in the chat, the ones the bot sent itself included, are shown to the bot (`"images": false` turns that off): the ones on the message it is answering, then the most recent others, up to `max_images`. each is converted to a jpeg with `sips` first, so heic from an iphone works. it sees still images only.
