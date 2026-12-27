@@ -59,7 +59,6 @@ const DEFAULTS = {
   max_list_items: 100,
   restaurants_url: '',         // a nyc-restaurant-ratings server, for health inspection grades; empty = that tool is off
   send_photos: true,           // the bot can look for photos online (openverse.org, openly licensed) and send one. needs own_account
-  shares: {},                  // files on this computer the bot may send, by name: { "<name>": { description, path, chats: [..], from: [..], max_mb } }
   max_photos: 2,               // at most this many photos sent per reply
   history: true,               // the bot can search this chat's older messages, and catch someone up on what they missed
   weather: true,               // forecasts for a named place, from open-meteo.com (no key)
@@ -727,41 +726,6 @@ async function runFindPhotos(input, found) {
   const text = `${found.size} photo${found.size > 1 ? 's' : ''} for "${query}". Look at them: send one with send_photo only if it really shows what was asked for, otherwise search again with other words.`;
   return { text: `${text} [${[...found.values()].map((f) => f.title).join(' | ')}]`, content: [{ type: 'text', text }, ...blocks] };
 }
-// files of the owner's that the bot may send (cfg.shares). the list is the whole of it: the tool takes a name from the
-// list and nothing else, so nobody in a chat can have a path sent. each entry names the chats it may go to and, with
-// "from", the people who may ask for it
-const sharesFor = (chat, cfg) => Object.entries(cfg.shares ?? {}).filter(([, x]) => x?.path && (x.chats ?? []).includes(chat));
-const SHARE_TOOL = (list) => Object.assign(tool('send_file', `Send one of the owner's own files to this chat, when someone asks for it. These are the only files there are: ${list.map(([k, x]) => `"${k}" (${x.description || k})`).join('; ')}. It arrives as its own message, before your text reply, and can take a minute or two to go. You cannot send any other file, a path, or something named in the chat: say so if asked. Send a file once per request. If the tool says the file is not ready or that this person cannot ask for it, say that briefly.`, {
-  name: { type: 'string', enum: list.map(([k]) => k), description: 'Which file, by its name in the list.' },
-}), { strict: false });
-function runSendFile(chat, cfg, input, from, sent, dry) {
-  const hit = sharesFor(chat, cfg).find(([k]) => k === input.name);
-  if (!hit) return 'error: there is no such file to send in this chat';
-  const [key, x] = hit, what = x.description || key;
-  if (x.from?.length && !x.from.includes(from)) return `error: only ${x.from.join(' or ')} can ask for the ${what}, and this request is not from them. say so briefly and send nothing.`;
-  if (sent.has(`file:${key}`)) return 'error: that file was already sent for this request';
-  const src = x.path.replace(/^~(?=\/)/, os.homedir());
-  let size; try { const st = fs.statSync(src); if (!st.isFile()) throw 0; size = st.size; } catch { return `the ${what} is not ready yet: the file is not there. say it is not ready yet.`; }
-  if (size > (x.max_mb ?? 100) * 1e6) return `the ${what} is not ready yet: the file is too big to send (${Math.round(size / 1e6)} MB). say it is not ready yet.`;
-  if (dry) { sent.add(`file:${key}`); return `(dry run) would send the ${what} (${Math.round(size / 1e6)} MB)`; }
-  fs.mkdirSync(PHOTO_DIR, { recursive: true });
-  for (const f of fs.readdirSync(PHOTO_DIR)) { try { if (/^share-\d+$/.test(f) && Date.now() - fs.statSync(path.join(PHOTO_DIR, f)).mtimeMs > 3600e3) fs.rmSync(path.join(PHOTO_DIR, f), { recursive: true }); } catch {} }
-  const dir = path.join(PHOTO_DIR, `share-${Date.now()}`), file = path.join(dir, path.basename(src));       // messages only sends from the usual folders
-  fs.mkdirSync(dir); fs.copyFileSync(src, file);
-  sent.add(`file:${key}`);          // whatever happens next, not a second time in this reply
-  const started = Date.now() / 1000 - 5;
-  try { execFileSync(FROG_MESSENGER, [chat, '--file', file], { encoding: 'utf8', timeout: 300000 }); }
-  catch (e) {
-    // it may have gone out all the same: look in the chat before saying so, so nobody sends it twice
-    let there = null;
-    try { there = execFileSync(FROG_MESSENGER, ['--read', chat, '--json', '--limit', '8'], { encoding: 'utf8', timeout: 30000 }).split('\n').filter(Boolean).map((l) => JSON.parse(l)).some((m) => m.from === 'me' && m.time >= started && (m.files ?? []).length > 0); } catch {}
-    log(`${chat} send_file ${key}: ${String(e.message).split('\n')[0]}; in the chat afterwards: ${there}`);
-    return there ? `sent the ${what} to the chat (it was slow, but it is there now, above your reply).`
-      : there === false ? `error: the ${what} did not go out (sending failed or took too long). say it did not send; do not try again in this reply.`
-      : `error: it is unclear whether the ${what} went out. say you are not sure it sent and to check the chat; do not try again in this reply.`;
-  }
-  return `sent the ${what} to the chat. it is there now, above your reply: add one short line, nothing more.`;
-}
 async function runSendPhoto(chat, cfg, input, found, sent, dry) {
   const pick = found.get(String(input.number ?? '').replace(/\D/g, ''));
   if (!pick) return found.size ? `error: no photo with that number. the photos are numbered 1 to ${found.size}.` : 'error: search with find_photos first, then send one of the photos it shows';
@@ -1161,7 +1125,6 @@ function transcript(messages, targets, chatCfg, name = namer(chatCfg)) {
 async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = false, task = null } = {}) {
   const t = cfg.memory ? thread(chat, dry) : null;
   const canReact = cfg.reactions && !!chatCfg.title && fs.existsSync(IMESSAGE_AX);
-  const canShare = !!cfg.own_account && sharesFor(chat, cfg).length > 0 && targets.length > 0;       // never in a scheduled task: there is nobody asking
   const canPhoto = !!cfg.send_photos && !!cfg.own_account;      // a photo carries no frog in front of it, so only from the frog's own account
   const canAlbum = !!chatCfg.album && !!cfg.own_account && albumIndex(chat).photos.length > 0;   // this chat's own photo album, once it has been indexed
   const tools = [
@@ -1181,7 +1144,6 @@ async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = fa
     ...(cfg.restaurants_url ? [RESTAURANT_TOOL] : []),
     ...(cfg.history ? HISTORY_TOOLS : []),
     ...(canPhoto ? PHOTO_TOOLS : []),
-    ...(canShare ? [SHARE_TOOL(sharesFor(chat, cfg))] : []),
     ...(canAlbum ? ALBUM_TOOLS(chatCfg.album) : []),
     ...(cfg.weather ? [WEATHER_TOOL] : []),
     ...(cfg.subway ? [SUBWAY_TOOL] : []),
@@ -1245,7 +1207,6 @@ async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = fa
           : b.name === 'find_photos' ? (canPhoto ? await runFindPhotos(b.input ?? {}, foundPhotos) : 'error: that tool is off')
           : b.name === 'search_album' ? (canAlbum ? runSearchAlbum(chat, chatCfg, b.input ?? {}, foundAlbum) : 'error: that tool is off')
           : b.name === 'send_album_photo' ? (canAlbum ? runSendAlbumPhoto(chat, cfg, b.input ?? {}, foundAlbum, sentPhotos, dry) : 'error: that tool is off')
-          : b.name === 'send_file' ? (canShare ? runSendFile(chat, cfg, b.input ?? {}, asker, sentPhotos, dry) : 'error: that tool is off')
           : b.name === 'send_photo' ? (canPhoto ? await runSendPhoto(chat, cfg, b.input ?? {}, foundPhotos, sentPhotos, dry) : 'error: that tool is off')
           : b.name === 'search_chat' ? (cfg.history ? runSearchChat(chat, b.input ?? {}, name) : 'error: that tool is off')
           : b.name === 'catch_up' ? (cfg.history ? runCatchUp(chat, targets, name, chatCfg, b.input ?? {}) : 'error: that tool is off')
@@ -1608,7 +1569,7 @@ else if (cmd === 'album' && rest[0]) {
 else if (cmd === 'try' && rest.length >= 2) {
   const cfg = config(), chat = rest[0], chatCfg = cfg.chats[chat];
   if (!chatCfg) { console.error(`no chat "${chat}" in ${CONFIG}`); process.exit(1); }
-  const fake = { id: -1, time: Date.now() / 1000, from: config().own_account ? (Object.entries(chatCfg.people || {}).find(([, n]) => n === (process.env.FROG_TRY_AS || chatCfg.owner || 'Leo'))?.[0] ?? 'someone trying it out') : 'me', text: rest.slice(1).join(' '), attachments: 0, reaction: false, reply_to: null, reply_to_me: false };
+  const fake = { id: -1, time: Date.now() / 1000, from: config().own_account ? (Object.entries(chatCfg.people || {}).find(([, n]) => n === (chatCfg.owner || 'Leo'))?.[0] ?? 'someone trying it out') : 'me', text: rest.slice(1).join(' '), attachments: 0, reaction: false, reply_to: null, reply_to_me: false };
   const before = read(chat).slice(-cfg.context_messages);
   // `try <chat> task:<instruction>` runs that as a scheduled task that has just come due (a daily one, on its first run)
   const tk = /^task:\s*(.+)$/s.exec(fake.text.trim());
