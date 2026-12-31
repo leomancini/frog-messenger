@@ -1184,7 +1184,8 @@ async function compose(client, chat, chatCfg, cfg, messages, targets, { dry = fa
     if (m && !m.reaction && m.text && !isOwnFrog(m)) inlineTo = m;
   }
   text = noFrog(text.replace(/<\/?reply[^>]*>/g, '')).trim();                    // the frog emoji is only ever the prefix frog-messenger adds, never the model's
-  if (!text || text === 'NO_REPLY') return null;
+  // NO_REPLY anywhere means silence: the model sometimes puts a remark beside it ("no reply needed"), and neither is for the chat
+  if (!text || /\bNO_REPLY\b/.test(text)) return null;
   const showsList = !!(t && cfg.lists && t.list.length > 3 && text.split('\n').filter((l) => l.trim()).length > 4);      // the chat's list, read back
   const cap = sortedList || showsList ? Math.max(cfg.max_list_chars, cfg.max_reply_chars) : cfg.max_reply_chars;
   if (text.length > cap) text = text.slice(0, cap - 1).trimEnd() + '…';
